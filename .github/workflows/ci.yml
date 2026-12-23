@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/rebuild-apex5-macro-editor]
   pull_request:
 
 concurrency:
@@ -19,4 +19,21 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - run: bun run test
-      - run: bun run build
+      - run: bun run release
+      - name: Verify Universal app and build installer
+        working-directory: build
+        run: |
+          app="Apex Station.app"
+          for binary in ApexStation ApexPad; do
+            lipo "$app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+          done
+          codesign --verify --deep --strict "$app"
+          pkgbuild --component "$app" --install-location /Applications Apex-Station-Universal.pkg
+          shasum -a 256 *.pkg *.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Apex-Station-Universal
+          path: |
+            build/*.pkg
+            build/*.zip
+            build/SHA256SUMS
