@@ -239,10 +239,11 @@ final class ControllerService {
 
     private func reloadLighting(_ slot: Int) async {
         let active = activeProfile
-        defer { Task { await switchBack(to: active) } }
+
         let box = AssemblerBox(command: .readLighting)
         guard (try? await channel.collect(Flydigi.readLighting(slot)) { box.add($0) }) != nil,
-              let r = box.result, let l = Lighting(slot: r.slot, bytes: r.bytes) else { return }
+              let r = box.result, let l = Lighting(slot: r.slot, bytes: r.bytes) else { await switchBack(to: active); return }
+        await switchBack(to: active)
         lighting[slot] = l
         ProfileBackup.save(profiles, lighting: Array(lighting.values))
     }
@@ -251,13 +252,24 @@ final class ControllerService {
         await edit { $0.setStick(config, left: left) }
     }
 
-    /// Stores `macro` on its button, replacing any macro that button had.
-    func setMacro(_ macro: Macro) async {
-        await edit { p in p.setMacros(p.macros.filter { $0.key != macro.key } + [macro]) }
-    }
-
-    func removeMacro(on key: FlydigiKey) async {
-        await edit { p in p.setMacros(p.macros.filter { $0.key != key }) }
+    /// A macro transaction is the only operation here that commits the whole bank.
+    /// Pin the editor's snapshot and reject stale work, even if both slots have identical macros.
+    func writeMacro(_ macro: Macro?, on key: FlydigiKey, in profile: Profile) async throws {
+        guard !saving, recordedSteps == nil, activeProfile == profile.slot, editingProfile == profile,
+              let light = lighting[profile.slot], connected else {
+            throw MacroError("Profile unavailable or changed. Reopen the editor.")
+        }
+        let edited = try profile.editingMacro(on: key, with: macro)
+        var version = UInt16.random(in: 0..<UInt16.max)
+        while version == UInt16(profile.bytes[225]) | UInt16(profile.bytes[226]) << 8 {
+            version = UInt16.random(in: 0..<UInt16.max)
+        }
+        saving = true
+        defer { saving = false }
+        try ProfileBackup.beforeMacro(profile, light)
+        let verified = try await channel.macroTransfer.commit(from: profile, to: edited, lighting: light, version: version)
+        profiles = profiles.map { $0.slot == profile.slot ? verified : $0 }
+        ProfileBackup.save(profiles, lighting: Array(lighting.values))
     }
 
     /// Steps recorded so far, while recording a macro from the controller.
@@ -271,17 +283,18 @@ final class ControllerService {
     /// Where input comes from: the cable's stream, or Bluetooth.
     private var inputSource: LiveInput { connected || !bluetooth ? channel.live : pad.live }
 
-    func startRecording() {
-        guard canRead, recordingTask == nil else { return }
+    func startRecording(limit: Int) {
+        guard limit >= 2, canRead, recordingTask == nil else { return }
         recordedSteps = []
         hold()
         let source = inputSource
         recordingTask = Task {
             await waitUntilLive()
-            var recorder = MacroRecorder()
+            guard !Task.isCancelled, held || (!connected && bluetooth) else { return }
+            var recorder = MacroRecorder(limit: limit)
             let start = ContinuousClock.now
             func elapsed() -> Int { Int((ContinuousClock.now - start) / .milliseconds(1)) }
-            while !Task.isCancelled, !recorder.isFull {
+            while !Task.isCancelled, !recorder.isFull, held || (!connected && bluetooth) {
                 recorder.add(source.snapshot().state, at: elapsed())
                 if recorder.steps.count != recordedSteps?.count { recordedSteps = recorder.steps }
                 try? await Task.sleep(for: .milliseconds(2))
@@ -359,16 +372,18 @@ final class ControllerService {
 
     private func reloadProfile(_ slot: Int) async {
         let active = activeProfile
-        defer { Task { await switchBack(to: active) } }
+
         let box = AssemblerBox()
         guard (try? await channel.collect(Flydigi.readProfile(slot)) { box.add($0) }) != nil,
-              let r = box.result, let p = Profile(slot: r.slot, bytes: r.bytes) else { return }
+              let r = box.result, let p = Profile(slot: r.slot, bytes: r.bytes) else { await switchBack(to: active); return }
+        await switchBack(to: active)
         profiles = profiles.map { $0.slot == slot ? p : $0 }
         ProfileBackup.save(profiles, lighting: Array(lighting.values))
     }
 
     /// Makes `slot` the active profile, like the controller's Fast Swap.
     func useProfile(_ slot: Int) async {
+        guard !saving else { return }
         _ = try? await channel.request(Flydigi.applyProfile(slot))
         await loadActiveProfile()
     }
@@ -393,7 +408,7 @@ final class ControllerService {
     private func loadProfiles() async {
         await loadActiveProfile()
         let active = activeProfile
-        defer { Task { await switchBack(to: active) } }
+
         var loaded: [Profile] = []
         for slot in 0..<4 {
             let box = AssemblerBox()
@@ -410,6 +425,7 @@ final class ControllerService {
                 lighting[slot] = l
             }
         }
+        await switchBack(to: active)
         profiles = loaded
         ProfileBackup.save(loaded, lighting: Array(lighting.values))
     }
@@ -776,21 +792,6 @@ final class ControllerService {
     }
 }
 
-/// Collects a profile's chunks as they arrive on the channel's thread.
-private final class AssemblerBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var assembler: ProfileAssembler
-    init(command: Flydigi.Command = .readProfile) { assembler = ProfileAssembler(command: command) }
-    private(set) var result: (slot: Int, bytes: [UInt8])?
-
-    /// Returns true once the whole profile has arrived.
-    func add(_ reply: [UInt8]) -> Bool {
-        lock.withLock {
-            if let r = assembler.add(reply) { result = r }
-            return result != nil
-        }
-    }
-}
 
 /// Keeps a copy of every profile read from the controller, so nothing written later can be lost.
 /// Backups live in ~/Library/Application Support/Apex Station/Backups/<date>/profile-<slot>.bin;
@@ -799,6 +800,13 @@ enum ProfileBackup {
     static var folder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Apex Station/Backups", isDirectory: true)
+    }
+
+    static func beforeMacro(_ profile: Profile, _ light: Lighting) throws {
+        let dir = folder.deletingLastPathComponent().appendingPathComponent("Macro Backups/\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(profile.bytes).write(to: dir.appendingPathComponent("profile-\(profile.slot).bin"), options: .atomic)
+        try Data(light.bytes).write(to: dir.appendingPathComponent("lighting-\(profile.slot).bin"), options: .atomic)
     }
 
     static func save(_ profiles: [Profile], lighting: [Lighting] = []) {

@@ -125,9 +125,9 @@ private struct ButtonPanel: View {
             VStack(alignment: .leading, spacing: 10) {
                 Caption("Acts as")
                 ChipPicker(options: [ActsAs.button, .macro, .key], selection: mode, label: actsAsLabel) { wanted in
+                    guard macro == nil || wanted == .macro else { return }
                     composingMacro = wanted == .macro
                     composingKey = wanted == .key
-                    if wanted != .macro, macro != nil { Task { await service.removeMacro(on: key) } }
                     if wanted != .key, hasKey { service.editKeyboardMouse { $0[key] = nil } }
                 }
                 if mode == .button {
@@ -136,15 +136,15 @@ private struct ButtonPanel: View {
             }
             switch mode {
             case .macro:
-                let others = profile.macros.filter { $0.key != key }.count
-                MacroEditor(key: key, saved: macro, slotsLeft: Profile.maxMacros - others) { composingMacro = false }
+                if macro != nil { Note("To switch back to Button or Key, delete the macro in Edit macro.") }
+                MacroEditor(key: key, profile: profile) { composingMacro = false }
                     .id("\(profile.slot)-\(key)")
             case .key:
                 KeyAssign(key: key)
             case .button:
                 TurboSection(key: key, turbo: profile.turbo(for: key))
             }
-            if mode != .key {
+            if mode == .button {
                 Text("Saved to profile \(profile.slot + 1) on the controller. It applies over Bluetooth and in Switch mode; Steam and SDL games read the buttons themselves and skip it.")
                     .font(Theme.noteFont).foregroundStyle(Theme.label).fixedSize(horizontal: false, vertical: true)
             }

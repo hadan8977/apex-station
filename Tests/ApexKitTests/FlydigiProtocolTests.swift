@@ -302,7 +302,7 @@ private func bytes(_ hex: String) -> [UInt8] { hex.split(separator: " ").map { U
     @Test func macroEncodingMatchesSpaceStationsLayout() throws {
         var p = try #require(Profile(slot: 0, bytes: record))
         // M1 plays A down at 0 ms, up at 50 ms; M2 (toggle) plays B down at 0, up at 1000 ms.
-        p.setMacros([
+        try p.setMacros([
             Macro(key: .m1, mode: .once, steps: [.init(key: .a, press: true, time: 0), .init(key: .a, press: false, time: 50)]),
             Macro(key: .m2, mode: .toggle, steps: [.init(key: .b, press: true, time: 0), .init(key: .b, press: false, time: 1000)]),
         ])
@@ -316,7 +316,7 @@ private func bytes(_ hex: String) -> [UInt8] { hex.split(separator: " ").map { U
         #expect(p.mapping(for: .m1) == .macro && p.mapping(for: .m2) == .macro)
         #expect(p.macros.count == 2 && p.macros[1].mode == .toggle && p.macros[1].steps.last?.time == 1000)
         // Removing a macro hands the button back.
-        p.setMacros([p.macros[0]])
+        try p.setMacros([p.macros[0]])
         #expect(p.mapping(for: .m2) == .standard && p.macros.count == 1)
     }
 
@@ -335,7 +335,7 @@ private func bytes(_ hex: String) -> [UInt8] { hex.split(separator: " ").map { U
     @Test func macroLoopPausesFollowMacroOrder() throws {
         var p = try #require(Profile(slot: 0, bytes: record))
         let tap: [Macro.Step] = [.init(key: .a, press: true, time: 0), .init(key: .a, press: false, time: 50)]
-        p.setMacros([Macro(key: .m1, mode: .whileHeld, steps: tap), Macro(key: .m2, mode: .toggle, steps: tap, interval: 120)])
+        try p.setMacros([Macro(key: .m1, mode: .whileHeld, steps: tap), Macro(key: .m2, mode: .toggle, steps: tap, interval: 120)])
         // Bytes 820-824, 10 ms units: 50 ms default, 120 ms, then unused slots.
         #expect(Array(p.bytes[820..<825]) == [5, 12, 0xFF, 0xFF, 0xFF])
         #expect(p.macros.map(\.interval) == [50, 120])

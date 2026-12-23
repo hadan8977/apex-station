@@ -19,7 +19,7 @@ public struct Macro: Sendable, Equatable, Codable {
     public var key: FlydigiKey
     public var mode: Mode
     public var steps: [Step]
-    /// Pause between repeats when it loops (while held or toggled), in ms, 0-250 in 10 ms steps.
+    /// Pause between repeats when it loops (while held or toggled), in ms, 0-2540 in 10 ms steps.
     public var interval: Int
 
     /// Space Station's default pause between repeats.
@@ -33,72 +33,135 @@ public struct Macro: Sendable, Equatable, Codable {
     }
 }
 
+public struct MacroError: LocalizedError, Equatable, Sendable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
+extension Macro {
+    public static let maxTime = 655_350
+    public static let maxInterval = 2540
+
+    public func validate() throws {
+        guard FlydigiKey.apex5.contains(key), !steps.isEmpty else { throw MacroError("Add a button press and release.") }
+        guard (0...Self.maxInterval).contains(interval), interval % 10 == 0 else {
+            throw MacroError("Repeat gap must be 0–2540 ms in 10 ms increments.")
+        }
+        var held = Set<FlydigiKey>()
+        var last = 0
+        for (i, step) in steps.enumerated() {
+            guard (last...Self.maxTime).contains(step.time), step.time % 10 == 0 else {
+                throw MacroError("Step \(i + 1) needs ordered 10 ms timing within 655350 ms.")
+            }
+            guard FlydigiKey.macroTargets.contains(step.key) else { throw MacroError("Unsupported output at step \(i + 1).") }
+            guard held.contains(step.key) != step.press else {
+                throw MacroError("Step \(i + 1) needs a \(step.press ? "release" : "press") of \(step.key.name) first.")
+            }
+            if step.press { held.insert(step.key) } else { held.remove(step.key) }
+            last = step.time
+        }
+        if let key = held.first { throw MacroError("Add a release for \(key.name).") }
+    }
+}
+
 extension Profile {
-    // Format 3.1 keeps macros in bytes 230-767: a count, an offset table of `maxMacros` entries
-    // (in 4-byte units), then per macro a 4-byte header (trigger key, action count LE, mode) and
-    // 4-byte actions (time since start in 10 ms units LE, key, 1 press / 0 release).
-    static let macroOffset = 230
-    static let macroSize = 538
     public static let maxMacros = 5
     public static let maxMacroSteps = 128
-    static let macroTick = 10
-    /// One byte per macro, in macro order: the pause between repeats in 10 ms units.
-    static let macroIntervalOffset = 820
+    private static let page = 230..<768
+    private static let intervals = 820..<825
 
-    public var macros: [Macro] {
-        let d = Array(bytes[Self.macroOffset..<(Self.macroOffset + Self.macroSize)])
+    public var macros: [Macro] { (try? decodedMacros()) ?? [] }
+
+    /// Editing needs the entire page to be understood. Never repack a partial decode.
+    public func decodedMacros() throws -> [Macro] {
+        guard bytes.count == Self.size, bytes.starts(with: [1, 3]) else {
+            throw MacroError("Onboard editing requires an Apex 5 format 3.1 profile.")
+        }
+        let d = Array(bytes[Self.page])
         let count = Int(d[0])
-        guard (1...Self.maxMacros).contains(count) else { return [] }
-        let base = Self.maxMacros + 1
+        let invalid = MacroError("Unknown or damaged macro page. Editing is disabled.")
+        if count == 255 && d.allSatisfy({ $0 == 255 }) { return [] }
+        guard count <= Self.maxMacros else { throw invalid }
         var result: [Macro] = []
+        var cursor = 6
+        var total = 0
         for i in 0..<count {
-            let start = base + Int(d[i + 1]) * 4
-            guard start + 4 <= d.count, let key = FlydigiKey(rawValue: d[start]) else { continue }
-            let actions = Int(d[start + 1]) | Int(d[start + 2]) << 8
-            let mode = Macro.Mode(rawValue: d[start + 3]) ?? .once
+            let start = 6 + Int(d[1 + i]) * 4
+            guard start == cursor, start + 4 <= d.count,
+                  let key = FlydigiKey(rawValue: d[start]), FlydigiKey.apex5.contains(key),
+                  !result.contains(where: { $0.key == key }),
+                  let mode = Macro.Mode(rawValue: d[start + 3]) else { throw invalid }
+            let n = Int(d[start + 1]) | Int(d[start + 2]) << 8
+            total += n
+            cursor = start + 4 + n * 4
+            guard n > 0, cursor <= d.count, total <= Self.maxMacroSteps else { throw invalid }
             var steps: [Macro.Step] = []
-            for j in 0..<actions {
-                let o = start + 4 + j * 4
-                guard o + 3 < d.count, let k = FlydigiKey(rawValue: d[o + 2]) else { break }
-                steps.append(.init(key: k, press: d[o + 3] == 1, time: (Int(d[o]) | Int(d[o + 1]) << 8) * Self.macroTick))
+            for offset in stride(from: start + 4, to: cursor, by: 4) {
+                guard let target = FlydigiKey(rawValue: d[offset + 2]), FlydigiKey.macroTargets.contains(target),
+                      d[offset + 3] <= 1 else { throw invalid }
+                let time = (Int(d[offset]) | Int(d[offset + 1]) << 8) * 10
+                guard time >= (steps.last?.time ?? 0) else { throw invalid }
+                steps.append(.init(key: target, press: d[offset + 3] == 1, time: time))
             }
-            let interval = bytes[Self.macroIntervalOffset + i]
+            let gap = bytes[Self.intervals.lowerBound + i]
             result.append(Macro(key: key, mode: mode, steps: steps,
-                                interval: interval == 0xFF ? Macro.defaultInterval : Int(interval) * Self.macroTick))
+                                interval: gap == 255 ? Macro.defaultInterval : Int(gap) * 10))
         }
         return result
     }
 
-    /// Replaces the profile's macros and points each macro's button at it.
-    public mutating func setMacros(_ macros: [Macro]) {
-        let kept = Array(macros.prefix(Self.maxMacros)).map { m in
-            Macro(key: m.key, mode: m.mode, steps: Array(m.steps.prefix(Self.maxMacroSteps)), interval: m.interval)
+    /// Replace in place so the other triggers retain their order and interval.
+    public func editingMacro(on key: FlydigiKey, with macro: Macro?) throws -> Profile {
+        var list = try decodedMacros()
+        if let macro {
+            guard macro.key == key else { throw MacroError("Trigger changed.") }
+            try macro.validate()
+            if let index = list.firstIndex(where: { $0.key == key }) { list[index] = macro }
+            else { list.append(macro) }
+        } else {
+            list.removeAll { $0.key == key }
         }
-        // Buttons that ran a macro which is gone go back to their own function.
-        for old in self.macros where !kept.contains(where: { $0.key == old.key }) && mapping(for: old.key) == .macro {
-            setMapping(.standard, for: old.key)
+        var copy = self
+        try copy.setMacros(list)
+        if macro != nil { copy.setMapping(.macro, for: key) }
+        return copy
+    }
+
+    public mutating func setMacros(_ list: [Macro]) throws {
+        let old = try decodedMacros()
+        guard list.count <= Self.maxMacros, Set(list.map(\.key)).count == list.count else {
+            throw MacroError("Use up to five different triggers.")
         }
-        var d = [UInt8](repeating: 0, count: Self.maxMacros + 1)
-        d[0] = UInt8(kept.count)
-        var offset = 0
-        for (i, m) in kept.enumerated() where i < kept.count - 1 {
-            offset += m.steps.count + 1
-            d[i + 2] = UInt8(offset)
+        guard list.reduce(0, { $0 + $1.steps.count }) <= Self.maxMacroSteps else {
+            throw MacroError("All five macros share 128 steps.")
         }
-        for m in kept {
-            d += [m.key.rawValue, UInt8(m.steps.count & 0xFF), UInt8(m.steps.count >> 8), m.mode.rawValue]
-            for s in m.steps.sorted(by: { $0.time < $1.time }) {
-                let t = max(0, s.time) / Self.macroTick
-                d += [UInt8(t & 0xFF), UInt8((t >> 8) & 0xFF), s.key.rawValue, s.press ? 1 : 0]
+        var page = [UInt8](repeating: 0, count: 6)
+        page[0] = UInt8(list.count)
+        var gaps = [UInt8](repeating: 255, count: Self.maxMacros)
+        var copy = self
+        for removed in old where !list.contains(where: { $0.key == removed.key }) && mapping(for: removed.key) == .macro {
+            copy.setMapping(.standard, for: removed.key)
+        }
+        for (i, macro) in list.enumerated() {
+            if let previous = old.firstIndex(of: macro) {
+                gaps[i] = bytes[Self.intervals.lowerBound + previous]
+            } else {
+                try macro.validate()
+                copy.setMapping(.macro, for: macro.key)
+                gaps[i] = UInt8(macro.interval / 10)
             }
-            setMapping(.macro, for: m.key)
+            page[1 + i] = UInt8((page.count - 6) / 4)
+            page += [macro.key.rawValue, UInt8(macro.steps.count), 0, macro.mode.rawValue]
+            for step in macro.steps {
+                let ticks = step.time / 10
+                page += [UInt8(ticks & 255), UInt8(ticks >> 8), step.key.rawValue, step.press ? 1 : 0]
+            }
         }
-        d = Array(d.prefix(Self.macroSize))
-        d += [UInt8](repeating: 0xFF, count: Self.macroSize - d.count)
-        bytes.replaceSubrange(Self.macroOffset..<(Self.macroOffset + Self.macroSize), with: d)
-        for i in 0..<Self.maxMacros {
-            bytes[Self.macroIntervalOffset + i] = i < kept.count ? UInt8(min(250, max(0, kept[i].interval)) / Self.macroTick) : 0xFF
-        }
+        page += [UInt8](repeating: 255, count: Self.page.count - page.count)
+        copy.bytes.replaceSubrange(Self.page, with: page)
+        copy.bytes.replaceSubrange(Self.intervals, with: gaps)
+        self = copy
     }
 }
 
@@ -179,18 +242,25 @@ public struct MacroRecorder: Sendable {
     private var held: Set<FlydigiKey> = []
     private var startedAt: Int?
 
-    public init() {}
+    private let limit: Int
+    public init(limit: Int = Profile.maxMacroSteps) { self.limit = min(Profile.maxMacroSteps, max(0, limit)) }
 
-    public var isFull: Bool { steps.count >= Profile.maxMacroSteps }
+    public var isFull: Bool { steps.count >= limit || (held.isEmpty && steps.count + 2 > limit) }
+
+    private func timestamp(_ ms: Int) -> Int {
+        let elapsed = min(Macro.maxTime, max(0, ms - (startedAt ?? ms)))
+        return max(steps.last?.time ?? 0, (elapsed + 5) / 10 * 10)
+    }
 
     /// Feeds one input sample taken `ms` milliseconds into the recording.
     public mutating func add(_ state: GamepadState, at ms: Int) {
         let down = FlydigiKey.pressed(in: state, among: FlydigiKey.macroTargets)
         for key in FlydigiKey.macroTargets where down.contains(key) != held.contains(key) {
             guard !isFull else { return }
-            let start = startedAt ?? ms
-            startedAt = start
-            steps.append(.init(key: key, press: down.contains(key), time: ms - start))
+            // Reserve room for the matching releases, even on simultaneous presses.
+            if down.contains(key), steps.count + held.count + 2 > limit { continue }
+            if startedAt == nil { startedAt = ms }
+            steps.append(.init(key: key, press: down.contains(key), time: timestamp(ms)))
             if down.contains(key) { held.insert(key) } else { held.remove(key) }
         }
     }
@@ -198,7 +268,7 @@ public struct MacroRecorder: Sendable {
     /// Ends the recording, releasing anything still held so the macro never leaves a button down.
     public mutating func finish(at ms: Int) -> [Macro.Step] {
         for key in FlydigiKey.macroTargets where held.contains(key) {
-            steps.append(.init(key: key, press: false, time: ms - (startedAt ?? ms)))
+            steps.append(.init(key: key, press: false, time: timestamp(ms)))
         }
         held = []
         return steps

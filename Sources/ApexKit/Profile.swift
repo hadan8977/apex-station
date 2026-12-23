@@ -457,6 +457,8 @@ public struct ProfileAssembler: Sendable {
     private let command: UInt8
     private var chunks: [Int: [UInt8]] = [:]
     private var total = 0
+    private var slot: Int?
+    private var failed = false
 
     /// `command` is the read command whose replies carry the chunks (`A3` profile, `A7` lighting).
     public init(command: Flydigi.Command = .readProfile) { self.command = command.rawValue }
@@ -465,9 +467,16 @@ public struct ProfileAssembler: Sendable {
     public mutating func add(_ reply: some RandomAccessCollection<UInt8>) -> (slot: Int, bytes: [UInt8])? {
         let f = Flydigi.strip(reply)
         guard f.count >= 6 + Int(Self.chunkSize), Flydigi.command(of: f) == command else { return nil }
+        let index = Int(f[4]), data = Array(f[6..<(6 + Int(Self.chunkSize))])
+        guard !failed, index < Int(f[3]), total == 0 || total == Int(f[3]),
+              slot == nil || slot == Int(f[5]), chunks[index] == nil || chunks[index] == data else {
+            failed = true
+            return nil
+        }
+        slot = Int(f[5])
         total = Int(f[3])
-        chunks[Int(f[4])] = Array(f[6..<(6 + Int(Self.chunkSize))])
-        guard total > 0, chunks.count == total else { return nil }
+        chunks[index] = data
+        guard chunks.count == total else { return nil }
         let bytes = (0..<total).flatMap { chunks[$0] ?? [] }
         return (Int(f[5]), bytes)
     }

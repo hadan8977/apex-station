@@ -23,6 +23,7 @@ public enum Flydigi {
 
     public enum Command: UInt8, Sendable {
         case getInfo = 0x01
+        case readUID = 0x04
         case getStatus = 0x10
         case setDataStreams = 0x11
         case rumble = 0x12
@@ -32,6 +33,7 @@ public enum Flydigi {
         case readProfile = 0xA3
         case writeProfileStart = 0xA4
         case writeProfileChunk = 0xA5
+        case saveProfile = 0xA6
         case readLighting = 0xA7
         case writeLightingStart = 0xA8
         case writeLightingChunk = 0xA9

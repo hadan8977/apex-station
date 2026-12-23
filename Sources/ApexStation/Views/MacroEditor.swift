@@ -1,151 +1,240 @@
 import ApexKit
 import SwiftUI
 
-/// Builds the macro a button plays: record it on the controller or load one saved on this Mac,
-/// adjust the gaps between steps, then save it to the profile.
+/// The inspector never writes on tab changes. A sheet keeps the trigger and
+/// profile snapshot fixed while editing, including during a recording.
 struct MacroEditor: View {
     @Environment(ControllerService.self) private var service
-    @Environment(Library.self) private var library
     let key: FlydigiKey
-    let saved: Macro?
-    /// Macros this profile can still take, counting this button's own.
-    let slotsLeft: Int
-    let onSaved: () -> Void
-
-    @ViewState private var mode: Macro.Mode = .once
-    @ViewState private var steps: [Macro.Step] = []
-    @ViewState private var interval = Macro.defaultInterval
-    @ViewState private var dirty = false
-    @ViewState private var naming = false
-    @ViewState private var name = ""
-
-    private var recording: Bool { service.recordedSteps != nil }
+    let profile: Profile
+    let onRemoved: () -> Void
+    @ViewState private var editing = false
+    @ViewState private var verified: Profile?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Caption("Plays")
-            ChipPicker(options: Macro.Mode.allCases, selection: mode, label: label) { mode = $0; dirty = true }
-            Text(detail(mode)).font(Theme.noteFont).foregroundStyle(Theme.label)
-            if mode != .once {
-                ValueSlider(title: "Pause between repeats", range: 0...250, unit: " ms", value: interval) { v in
-                    interval = (v + 5) / 10 * 10
-                    dirty = true
-                }
-            }
-        }
-        VStack(alignment: .leading, spacing: 10) {
+        let saved = profile.macros.first { $0.key == key }
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Caption("Steps")
+                Caption("Profile \(profile.slot + 1) · \(key.name)")
                 Spacer()
-                if let last = shown.last {
-                    Text(String(format: "%.2f s", Double(last.time) / 1000))
-                        .font(Theme.monoFont).foregroundStyle(Theme.label)
-                }
+                Text("\(profile.macros.count)/5 macros").font(Theme.monoFont)
             }
-            if recording {
-                recordingBanner
-            } else if steps.isEmpty {
-                Note("Record the buttons you press on the controller.")
-            } else {
-                stepList
+            if let saved {
+                Text("\(saved.mode.title) · \(saved.steps.count) steps · \(saved.steps.last?.time ?? 0) ms")
+                    .font(Theme.headingFont)
+                Text(saved.steps.prefix(8).map { $0.key.shortName + ($0.press ? "↓" : "↑") }.joined(separator: "  "))
+                    .font(Theme.monoFont).foregroundStyle(Theme.glow)
             }
-            HStack(spacing: 8) {
+            Button {
+                editing = true
+            } label: {
+                Label(saved == nil ? "Create macro" : "Edit macro", systemImage: "slider.horizontal.3")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            if verified == profile {
+                Label("Flash save and readback verified", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            Note("Use PC Wired to save. Close Input Test and turn off keyboard & mouse for playback. Steam or SDL takeover can bypass onboard macros.")
+        }
+        .sheet(isPresented: $editing) {
+            TimelineEditor(key: key, profile: profile) { result in
+                verified = result
+                if result.macros.allSatisfy({ $0.key != key }) { onRemoved() }
+            }
+        }
+    }
+}
+
+private extension Macro.Mode {
+    var title: String {
+        switch self {
+        case .once: "Once"
+        case .whileHeld: "While held"
+        case .toggle: "Toggle loop"
+        }
+    }
+}
+
+private struct TimelineEditor: View {
+    @Environment(ControllerService.self) private var service
+    @Environment(Library.self) private var library
+    @Environment(\.dismiss) private var dismiss
+    let key: FlydigiKey
+    let profile: Profile
+    let saved: Macro?
+    let completion: (Profile) -> Void
+    let capacity: Int
+    @ViewState private var draft: MacroDraft
+    @ViewState private var output = FlydigiKey.a
+    @ViewState private var issue: String?
+    @ViewState private var naming = false
+    @ViewState private var name = ""
+    @ViewState private var removing = false
+    @ViewState private var busy = false
+
+    init(key: FlydigiKey, profile: Profile, completion: @escaping (Profile) -> Void) {
+        self.key = key
+        self.profile = profile
+        self.completion = completion
+        let existing = profile.macros.first { $0.key == key }
+        saved = existing
+        _draft = ViewState(initialValue: MacroDraft(existing))
+        let others = profile.macros.filter { $0.key != key }
+        capacity = others.count == Profile.maxMacros ? 0 : Profile.maxMacroSteps - others.reduce(0) { $0 + $1.steps.count }
+    }
+
+    private var recording: Bool { service.recordedSteps != nil }
+    private var candidate: Macro? { try? draft.build(for: key) }
+
+    private var warning: String? {
+        do {
+            _ = try profile.decodedMacros()
+            if capacity < 2 { return "This profile is full. Remove a macro or free two steps." }
+            let macro = try draft.build(for: key)
+            _ = try profile.editingMacro(on: key, with: macro)
+            if service.info?.connection != .wired { return "Use PC Wired to write onboard." }
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("\(key.name) macro").font(Theme.titleFont)
+                Text("Profile \(profile.slot + 1)").foregroundStyle(Theme.secondary)
+                Spacer()
+                libraryMenu.disabled(recording)
                 recordButton
-                if !recording { libraryMenu }
             }
-            if !service.canRead && !recording {
-                Text("Recording needs Full controller, in settings.").font(Theme.noteFont).foregroundStyle(Theme.label)
-            }
-        }
-        if !recording { footer }
-    }
-
-    /// While recording, the steps coming in; otherwise the draft.
-    private var shown: [Macro.Step] { service.recordedSteps ?? steps }
-
-    // MARK: - Steps
-
-    private var stepList: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
-                HStack(spacing: 10) {
-                    Image(systemName: step.press ? "arrow.down.circle.fill" : "arrow.up.circle")
-                        .font(Theme.bodyFont)
-                        .foregroundStyle(step.press ? Theme.glow : Theme.label)
-                    Text(step.key.shortName)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .frame(minWidth: 30)
-                        .padding(.horizontal, 6).padding(.vertical, 3)
-                        .background(Color.white.opacity(step.press ? 0.1 : 0.04), in: .rect(cornerRadius: 6))
-                    Text(step.press ? "press" : "release").font(Theme.detailFont).foregroundStyle(Theme.secondary)
-                    Spacer()
-                    if i == 0 {
-                        Text("start").font(Theme.noteFont).foregroundStyle(Theme.label)
-                    } else {
-                        GapField(ms: gap(at: i)) { setGap($0, at: i) }
-                    }
-                    Button { remove(at: i) } label: {
-                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.label)
-                            .frame(width: 18, height: 18).contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
+            HStack {
+                Picker("Playback", selection: $draft.mode) {
+                    ForEach(Macro.Mode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).frame(width: 355)
+                Spacer()
+                if draft.mode != .once {
+                    TextField("Repeat gap", text: $draft.gap).frame(width: 145)
+                    Text("ms")
                 }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                if i < steps.count - 1 { Divider().overlay(Theme.stroke) }
+            }.disabled(recording)
+            if recording {
+                VStack(spacing: 14) {
+                    Label("Recording \(service.recordedSteps?.count ?? 0) / \(capacity)", systemImage: "record.circle")
+                        .foregroundStyle(.red).font(Theme.titleFont)
+                    Text("Stop to replace the timeline. Held buttons are released automatically.")
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                timeline
+                HStack {
+                    outputPicker($output).frame(width: 115)
+                    Button("+ Tap") { draft.append(output, press: true); draft.append(output, press: false) }
+                        .disabled(draft.rows.count + 2 > capacity)
+                    Button("+ Press") { draft.append(output, press: true) }
+                    Button("+ Release") { draft.append(output, press: false) }
+                    Spacer()
+                    Text("\(draft.rows.count)/\(capacity) steps · \(candidate?.steps.last?.time ?? 0) ms").font(Theme.monoFont)
+                }.disabled(draft.rows.count >= capacity)
             }
+            Divider()
+            Text(issue ?? (recording ? "Recording uses the raw controller stream." : warning ??
+                "Save commits the entire active profile, including lighting. Keep USB connected."))
+                .foregroundStyle(issue != nil || (!recording && warning != nil) ? Theme.warning : Theme.secondary)
+                .font(Theme.detailFont).frame(height: 32, alignment: .leading)
+            HStack {
+                if saved != nil {
+                    Button("Delete macro", role: .destructive) { removing = true }
+                        .confirmationDialog("Remove the onboard macro from \(key.name)?", isPresented: $removing) {
+                            Button("Remove and save", role: .destructive) { write(nil) }
+                        }
+                }
+                Button("Revert") { draft = MacroDraft(saved); issue = nil }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(busy ? "Verifying…" : "Write & verify") {
+                    if let candidate { write(candidate) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(warning != nil || candidate == saved || service.saving)
+            }.disabled(recording)
         }
-        .background(Color.white.opacity(0.04), in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.stroke))
+        .disabled(busy)
+        .onChange(of: draft) { issue = nil }
+        .interactiveDismissDisabled(busy || recording)
+        .onDisappear { if recording { Task { _ = await service.stopRecording() } } }
+        .padding(24).frame(width: 660, height: 560).background(Theme.sheet)
     }
 
-    private var recordingBanner: some View {
-        HStack(spacing: 10) {
-            Circle().fill(Color.red).frame(width: 9, height: 9).bloom(true, radius: 6)
-                .phaseAnimator([1.0, 0.35]) { $0.opacity($1) } animation: { _ in .easeInOut(duration: 0.6) }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Recording").font(Theme.buttonFont)
-                Text(shown.isEmpty ? "Press buttons on the controller…" : "\(shown.count) steps")
-                    .font(Theme.detailFont).foregroundStyle(Theme.secondary).monospacedDigit()
-            }
-            Spacer()
-        }
-        .padding(12)
-        .background(Color.red.opacity(0.08), in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.red.opacity(0.3)))
-    }
-
-    /// Macros saved on this Mac: save this one, or load a saved one into the editor.
-    private var libraryMenu: some View {
-        Menu {
-            Button("Save to library…") { name = ""; naming = true }
-                .disabled(steps.isEmpty)
-            if !library.macros.isEmpty {
-                Section("Load") {
-                    ForEach(library.macros) { m in
-                        Button("\(m.name) · \(m.macro.steps.count) steps") {
-                            mode = m.macro.mode
-                            steps = m.macro.steps
-                            interval = m.macro.interval
-                            dirty = true
+    private var timeline: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("STEP     OUTPUT               ACTION                     DELAY BEFORE")
+                Spacer()
+                Text("10 ms units")
+            }.font(Theme.noteFont).foregroundStyle(Theme.secondary)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach($draft.rows) { $row in
+                            let index = draft.rows.firstIndex(where: { $0.id == row.id }) ?? 0
+                            HStack(spacing: 10) {
+                                Text("\(index + 1)").font(Theme.monoFont).frame(width: 30)
+                                outputPicker($row.key).frame(width: 110)
+                                Picker("Action", selection: $row.press) {
+                                    Text("Press").tag(true)
+                                    Text("Release").tag(false)
+                                }.labelsHidden().pickerStyle(.segmented).frame(width: 142)
+                                TextField("Delay", text: $row.delay).multilineTextAlignment(.trailing)
+                                    .monospacedDigit().frame(width: 78)
+                                Text("ms").foregroundStyle(Theme.secondary)
+                                Spacer()
+                                Button { draft.move(row.id, by: -1) } label: { Image(systemName: "chevron.up") }
+                                    .disabled(index == 0).help("Move up")
+                                Button { draft.move(row.id, by: 1) } label: { Image(systemName: "chevron.down") }
+                                    .disabled(index + 1 == draft.rows.count).help("Move down")
+                                Button { let id = row.id; draft.rows.removeAll { $0.id == id } } label: {
+                                    Image(systemName: "trash")
+                                }.help("Delete step")
+                            }
+                            .padding(8).background(Theme.idle, in: RoundedRectangle(cornerRadius: 8))
+                            .id(row.id)
                         }
                     }
                 }
-                Menu("Delete") {
-                    ForEach(library.macros) { m in
-                        Button(m.name, role: .destructive) { library.deleteMacro(m) }
+                .overlay {
+                    if draft.rows.isEmpty {
+                        ContentUnavailableView("Build a sequence", systemImage: "list.number",
+                            description: Text("Choose a button below and add a tap, or record on the controller."))
                     }
                 }
+                .onChange(of: draft.rows.count) { old, new in
+                    if new > old, let last = draft.rows.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
             }
-        } label: {
-            Label("Library", systemImage: "books.vertical")
-                .font(Theme.buttonFont)
-                .frame(maxWidth: .infinity).padding(.vertical, 8)
-                .glass(.capsule, interactive: true)
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    }
+
+    private func outputPicker(_ selection: Binding<FlydigiKey>) -> some View {
+        Picker("Button", selection: selection) {
+            ForEach(FlydigiKey.macroTargets, id: \.self) { Text($0.shortName).tag($0) }
+        }.labelsHidden()
+    }
+
+    private var libraryMenu: some View {
+        Menu("Library") {
+            Button("Save to library…") { name = ""; naming = true }.disabled(candidate == nil)
+            Section("Load") {
+                ForEach(library.macros) { item in
+                    Button(item.name) { draft = MacroDraft(item.macro) }
+                }
+            }
+            Menu("Delete") {
+                ForEach(library.macros) { item in Button(item.name) { library.deleteMacro(item) } }
+            }
+        }
+        .fixedSize()
         .alert("Save macro", isPresented: $naming) {
             TextField("Name", text: $name)
-            Button("Save") { library.saveMacro(Macro(key: key, mode: mode, steps: steps, interval: interval), name: name) }
+            Button("Save") { if let candidate { library.saveMacro(candidate, name: name) } }
             Button("Cancel", role: .cancel) {}
         }
     }
@@ -153,138 +242,34 @@ struct MacroEditor: View {
     private var recordButton: some View {
         Button {
             if recording {
+                busy = true
                 Task {
-                    let recorded = await service.stopRecording()
-                    if !recorded.isEmpty { steps = recorded; dirty = true }
+                    let steps = await service.stopRecording()
+                    if !steps.isEmpty {
+                        draft.rows = MacroDraft(Macro(key: key, mode: draft.mode, steps: steps)).rows
+                    } else { issue = "No input received. Check Full controller and close other input tools." }
+                    busy = false
                 }
             } else {
-                service.startRecording()
+                service.startRecording(limit: capacity)
             }
         } label: {
             Label(recording ? "Stop" : "Record", systemImage: recording ? "stop.fill" : "record.circle")
-                .font(Theme.buttonFont)
-                .frame(maxWidth: .infinity).padding(.vertical, 8)
-                .glass(.capsule, tint: recording ? Color.red.opacity(0.35) : nil, interactive: true)
-        }
-        .buttonStyle(.plain)
-        .disabled(!service.canRead && !recording)
-        .opacity(!service.canRead && !recording ? 0.4 : 1)
+        }.disabled(!recording && (!service.canRead || capacity < 2))
+        .help("Recording needs Full controller. Stop to replace the sequence.")
     }
 
-    // MARK: - Save
-
-    @ViewBuilder private var footer: some View {
-        let canSave = !steps.isEmpty && (saved != nil || slotsLeft > 0) && dirty && !service.saving
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    Task {
-                        await service.setMacro(Macro(key: key, mode: mode, steps: steps, interval: interval))
-                        dirty = false
-                        onSaved()
-                    }
-                } label: {
-                    Text(saved == nil ? "Save macro" : "Save changes")
-                        .font(Theme.buttonFont)
-                        .frame(maxWidth: .infinity).padding(.vertical, 8)
-                        .background(canSave ? Theme.accent : Color.white.opacity(0.06), in: .capsule)
-                        .foregroundStyle(canSave ? .white : Theme.label)
-                        .bloom(canSave, radius: 8)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSave)
-                if dirty, saved != nil {
-                    Button("Undo") { load(saved) }.buttonStyle(.plain).foregroundStyle(Theme.secondary)
-                }
-            }
-            if saved == nil && slotsLeft <= 0 {
-                Text("This profile already has \(Profile.maxMacros) macros, the most it can hold.")
-                    .font(Theme.noteFont).foregroundStyle(Theme.warning)
-            } else {
-                Text("\(slotsLeft) of \(Profile.maxMacros) macro slots free on this profile · \(steps.count)/\(Profile.maxMacroSteps) steps")
-                    .font(Theme.noteFont).foregroundStyle(Theme.label)
+    private func write(_ macro: Macro?) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await service.writeMacro(macro, on: key, in: profile)
+                if let result = service.editingProfile { completion(result) }
+                dismiss()
+            } catch {
+                issue = error.localizedDescription + " Check the controller before retrying."
             }
         }
-        .onAppear { load(saved) }
-        .onChange(of: saved) { _, new in if !dirty { load(new) } }
-    }
-
-    private func load(_ macro: Macro?) {
-        mode = macro?.mode ?? .once
-        steps = macro?.steps ?? []
-        interval = macro?.interval ?? Macro.defaultInterval
-        dirty = false
-    }
-
-    // MARK: - Editing
-
-    private func gap(at i: Int) -> Int { steps[i].time - steps[i - 1].time }
-
-    /// Changing a gap moves this step and everything after it.
-    private func setGap(_ ms: Int, at i: Int) {
-        let delta = max(0, ms) - gap(at: i)
-        for j in i..<steps.count { steps[j].time += delta }
-        dirty = true
-    }
-
-    private func remove(at i: Int) {
-        let removedGap = i > 0 ? gap(at: i) : 0
-        steps.remove(at: i)
-        if i == 0, let first = steps.first?.time {
-            for j in steps.indices { steps[j].time -= first }
-        } else {
-            for j in i..<steps.count { steps[j].time -= removedGap }
-        }
-        dirty = true
-    }
-
-    private func label(_ m: Macro.Mode) -> String {
-        switch m {
-        case .once: "Once"
-        case .whileHeld: "While held"
-        case .toggle: "Toggle"
-        }
-    }
-
-    private func detail(_ m: Macro.Mode) -> String {
-        switch m {
-        case .once: "Each press plays the macro once."
-        case .whileHeld: "Repeats for as long as you hold \(key.name)."
-        case .toggle: "Press \(key.name) to start repeating, press again to stop."
-        }
-    }
-}
-
-/// The wait before a step, in milliseconds, editable in place. The controller keeps 10 ms steps.
-private struct GapField: View {
-    let ms: Int
-    let commit: (Int) -> Void
-    @ViewState private var text = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(spacing: 2) {
-            Text("+").foregroundStyle(Theme.label)
-            TextField("", text: $text)
-                .textFieldStyle(.plain)
-                .multilineTextAlignment(.trailing)
-                .frame(width: 42)
-                .focused($focused)
-                .onSubmit(apply)
-                .onChange(of: focused) { _, f in if !f { apply() } }
-            Text("ms").foregroundStyle(Theme.label)
-        }
-        .font(Theme.monoFont)
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(Color.white.opacity(focused ? 0.1 : 0.05), in: .capsule)
-        .onAppear { text = "\(ms)" }
-        .onChange(of: ms) { _, new in text = "\(new)" }
-    }
-
-    private func apply() {
-        guard let v = Int(text.trimmingCharacters(in: .whitespaces)) else { text = "\(ms)"; return }
-        let rounded = min(60_000, max(0, (v + 5) / 10 * 10))
-        text = "\(rounded)"
-        if rounded != ms { commit(rounded) }
     }
 }

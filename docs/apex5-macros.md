@@ -8,3 +8,9 @@ Protocol cross-check against OpenFlydigi 8fb560a, [layout and measurements](http
 2. Compare live profile and lighting, stage changed chunks, A2 even on same slot, verify before A6 (fresh LE tag at 225–226), verify again. A6 persists the whole working slot including lighting. Never auto-retry an ambiguous commit.
 3. Replace the inspector editor with a timeline and explicit edits. Test independent bindings, recording, malformed input and transaction failures.
 4. Run macOS tests and verify both architectures in the packaged app. Perform the USB acceptance procedure below before claiming persistence.
+
+## Acceptance
+
+With a wired Apex 5 (device type 128, firmware 7.0.4.5), back up the active profile and lighting. Use a spare bank, keep it selected, and set M3 to A once and M4 to B while held, both 80 ms taps, 200 ms repeat gap. Compare the whole profile and lighting after A2 and after A6. Unplug USB, reconnect, check that USB re-enumerated, compare the same UID, bank, tag and both records again. Restore the original profile, including its tag, and read again.
+
+This procedure passed on bank 4 using a local Swift harness calling the app's SettingsChannel.macroTransfer. After physical USB reconnection all 840 profile bytes and 380 lighting bytes matched. After restoration all 1,220 bytes matched the original backup. No controller identifiers or private profile dumps are included. This verifies storage. Actual button output, loop cadence, and interactive recording still need a playback test outside raw takeover.
