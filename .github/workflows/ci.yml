@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -25,7 +25,8 @@ jobs:
         run: |
           app="Apex Station.app"
           for binary in ApexStation ApexPad; do
-            lipo "$app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+            archs=$(lipo -archs "$app/Contents/MacOS/$binary")
+            [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
           done
           codesign --verify --deep --strict "$app"
           pkgbuild --component "$app" --install-location /Applications Apex-Station-Universal.pkg
